@@ -285,6 +285,17 @@ ActionList.prototype.getScript = function (params) {
   }
 };
 
+/**
+ * Get the public methods and properties of a Script Include for the editor.
+ *
+ * @param {Object} params - Request parameters, including class_name.
+ * @returns {Object} An object with found {boolean} and members {Array}.
+ */
+ActionList.prototype.getScriptIncludeMembers = function getScriptIncludeMembers(params) {
+  var class_name = params.class_name || params.sysparm_class_name || '';
+  return new snd_Xplore.ScriptIncludeMembers(class_name).get();
+};
+
 //==============================================================================
 // Xplore Runner
 //==============================================================================

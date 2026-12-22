@@ -1289,6 +1289,308 @@ $(function () {
   });
 
 
+  // Script Include member completion state.
+  var SI_CACHE_PREFIX = 'xplore_si_';
+  var server;
+  var si_cache = {};
+  var si_pending = {};
+  var tern_api_data = null;
+  var static_api_classes = null;
+  var completeTimer;
+
+  /**
+   * Escape a string so it can be used inside a regular expression.
+   *
+   * @param {string} value - The text to escape.
+   * @returns {string} The escaped text.
+   */
+  function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  /**
+   * Find the class name assigned to a variable with "new" in the editor text.
+   *
+   * @param {CodeMirror} editor - The editor.
+   * @param {string} varName - The variable name.
+   * @returns {string|null} The class name, or null when not found.
+   */
+  function findClassForVariable(editor, varName) {
+    var text = editor.getValue();
+    var pattern = new RegExp('(?:var|let|const)\\s+' + escapeRegExp(varName) +
+      '\\s*=\\s*new\\s+([a-zA-Z0-9_$.]+)\\s*\\(');
+    var match = pattern.exec(text);
+    return match ? match[1] : null;
+  }
+
+  /**
+   * Get the class names that the static Glide API dictionary already knows.
+   *
+   * @returns {Object} A map of class name to true.
+   */
+  function getStaticApiClasses() {
+    var classes = {};
+    var defs = [];
+    var builtins;
+    var i, key, def;
+    if (static_api_classes) return static_api_classes;
+    if (tern_api_data) defs.push(tern_api_data);
+    try {
+      defs.push(defaultJSAutocomplete());
+    } catch (e) {}
+    for (i = 0; i < defs.length; i++) {
+      def = defs[i];
+      if (!def || typeof def !== 'object') continue;
+      for (key in def) {
+        if (!Object.prototype.hasOwnProperty.call(def, key)) continue;
+        if (key.charAt(0) === '!') continue;
+        classes[key] = true;
+      }
+    }
+    builtins = ('Object Function Array String Number Boolean Date RegExp Error ' +
+      'EvalError RangeError ReferenceError SyntaxError TypeError URIError Math JSON ' +
+      'Promise Map Set WeakMap WeakSet Symbol Proxy Reflect ArrayBuffer DataView ' +
+      'Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array ' +
+      'Uint32Array Float32Array Float64Array').split(' ');
+    for (i = 0; i < builtins.length; i++) classes[builtins[i]] = true;
+    static_api_classes = classes;
+    return classes;
+  }
+
+  /**
+   * Check if a class name is in the static Glide API dictionary.
+   *
+   * @param {string} className - The class name to check.
+   * @returns {boolean} True when the static dictionary knows the class.
+   */
+  function isStaticApiClass(className) {
+    return !!getStaticApiClasses()[className];
+  }
+
+  /**
+   * Find Script Include context before the cursor, for example "util." in
+   * "var util = new MyHelper(); util.".
+   *
+   * @param {CodeMirror} editor - The editor.
+   * @returns {Object|null} Context with className and prefix, or null.
+   */
+  function getScriptIncludeContext(editor) {
+    var cur = editor.getCursor();
+    var line = editor.getLine(cur.line).slice(0, cur.ch);
+    var match = /([A-Za-z_$][\w$]*)\.([\w$]*)$/.exec(line);
+    var className;
+    if (!match) return null;
+    if (match[1] === 'this' || match[1] === 'window') return null;
+    className = findClassForVariable(editor, match[1]);
+    if (!className || isStaticApiClass(className)) return null;
+    return {className: className, prefix: match[2]};
+  }
+
+  /**
+   * Read a value from sessionStorage without throwing.
+   *
+   * @param {string} key - The storage key.
+   * @returns {string|null} The stored value, or null.
+   */
+  function readSessionItem(key) {
+    try {
+      return window.sessionStorage.getItem(key);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * Write a value to sessionStorage without throwing.
+   *
+   * @param {string} key - The storage key.
+   * @param {string} value - The value to store.
+   */
+  function writeSessionItem(key, value) {
+    try {
+      window.sessionStorage.setItem(key, value);
+    } catch (e) {}
+  }
+
+  /**
+   * Get cached Script Include members from memory or sessionStorage.
+   *
+   * @param {string} className - The Script Include class name.
+   * @returns {Object|null} The cached result, or null when not cached.
+   */
+  function getCachedScriptInclude(className) {
+    var raw, parsed;
+    if (Object.prototype.hasOwnProperty.call(si_cache, className)) {
+      return si_cache[className];
+    }
+    raw = readSessionItem(SI_CACHE_PREFIX + className);
+    if (!raw) return null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.members)) {
+      return null;
+    }
+    if (typeof parsed.found !== 'boolean') parsed.found = parsed.members.length > 0;
+    si_cache[className] = parsed;
+    return parsed;
+  }
+
+  /**
+   * Cache Script Include members in memory and sessionStorage.
+   *
+   * @param {string} className - The Script Include class name.
+   * @param {Object} result - The lookup result with found and members.
+   * @returns {Object} The cached result.
+   */
+  function storeScriptInclude(className, result) {
+    var value = {
+      found: !!(result && result.found),
+      members: result && Array.isArray(result.members) ? result.members : []
+    };
+    si_cache[className] = value;
+    writeSessionItem(SI_CACHE_PREFIX + className, JSON.stringify(value));
+    return value;
+  }
+
+  /**
+   * Get Script Include members from the cache, or load them from Xplore.
+   * Only one request runs for each class name at a time.
+   *
+   * @param {string} className - The Script Include class name.
+   * @param {Function} callback - Called with the result object.
+   */
+  function fetchScriptInclude(className, callback) {
+    var cached = getCachedScriptInclude(className);
+    if (cached) {
+      callback(cached);
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(si_pending, className)) {
+      si_pending[className] = callback;
+      return;
+    }
+    si_pending[className] = callback;
+
+    function finish(result) {
+      var fn = si_pending[className];
+      delete si_pending[className];
+      result = storeScriptInclude(className, result);
+      if (fn) fn(result);
+    }
+
+    $.ajax({
+      type: 'GET',
+      url: '/snd_xplore.do?action=getScriptIncludeMembers&sysparm_class_name=' +
+        encodeURIComponent(className),
+      dataType: 'json'
+    }).done(function (data) {
+      finish(data && data.result ? data.result : {found: false, members: []});
+    }).fail(function () {
+      finish({found: false, members: []});
+    });
+  }
+
+  /**
+   * Build the CodeMirror hint function for a Script Include.
+   *
+   * @param {string} className - The Script Include class name.
+   * @returns {Function} A hint function for editor.showHint.
+   */
+  function buildScriptIncludeHint(className) {
+    return function (editor) {
+      var cur = editor.getCursor();
+      var line = editor.getLine(cur.line).slice(0, cur.ch);
+      var match = /\.([\w$]*)$/.exec(line);
+      var prefix = match ? match[1].toLowerCase() : '';
+      var from = CodeMirror.Pos(cur.line, cur.ch - (match ? match[1].length : 0));
+      var cached = getCachedScriptInclude(className);
+      var members = cached && cached.members ? cached.members : [];
+      var list = [];
+      var i, member, signature;
+
+      for (i = 0; i < members.length; i++) {
+        member = members[i];
+        if (!member || !member.name) continue;
+        if (prefix && member.name.toLowerCase().indexOf(prefix) !== 0) continue;
+        signature = member.signature || (member.name + '()');
+        list.push({
+          text: member.name,
+          displayText: member.type === 'method' ? signature : member.name,
+          data: {
+            type: member.type === 'method' ? 'fn(' + signature + ')' : 'property'
+          }
+        });
+      }
+      return {list: list, from: from, to: CodeMirror.Pos(cur.line, cur.ch)};
+    };
+  }
+
+  /**
+   * Show CodeMirror hints for a cached Script Include.
+   *
+   * @param {CodeMirror} editor - The editor.
+   * @param {string} className - The Script Include class name.
+   * @returns {boolean} True when the hint was shown.
+   */
+  function showScriptIncludeHint(editor, className) {
+    if (typeof editor.showHint !== 'function') return false;
+    editor.showHint({
+      hint: buildScriptIncludeHint(className),
+      completeSingle: false
+    });
+    return true;
+  }
+
+  /**
+   * Show Script Include member hints for the variable before the cursor.
+   * Missing members are loaded from the Xplore processor first.
+   *
+   * @param {CodeMirror} editor - The editor.
+   * @returns {boolean} True when this handled completion, false for Tern.
+   */
+  function completeScriptInclude(editor) {
+    var context = getScriptIncludeContext(editor);
+    var className, cached;
+    if (!context) return false;
+    if (typeof editor.showHint !== 'function') return false;
+    className = context.className;
+    cached = getCachedScriptInclude(className);
+    if (cached) {
+      if (!cached.found || !cached.members || !cached.members.length) return false;
+      return showScriptIncludeHint(editor, className);
+    }
+    fetchScriptInclude(className, function (result) {
+      var current;
+      if (editor.state.completionActive) return;
+      current = getScriptIncludeContext(editor);
+      if (!current || current.className !== className) return;
+      if (result && result.found && result.members && result.members.length) {
+        showScriptIncludeHint(editor, className);
+      } else if (server) {
+        server.complete(editor);
+      }
+    });
+    return true;
+  }
+
+  /**
+   * Show completion suggestions shortly after the user stops typing.
+   *
+   * @param {CodeMirror} editor - The editor.
+   */
+  function autoComplete(editor) {
+    if (editor.state.completionActive) return;
+    clearTimeout(completeTimer);
+    completeTimer = setTimeout(function () {
+      if (editor.state.completionActive) return;
+      if (completeScriptInclude(editor)) return;
+      if (server) server.complete(editor);
+    }, 200);
+  }
+
   var is_mac = CodeMirror.keyMap.default == CodeMirror.keyMap.macDefault;
   var c_key = is_mac ? 'Cmd' : 'Ctrl';
   var def_shortcuts = {};
@@ -1470,17 +1772,18 @@ $(function () {
       snd_xplore_util.is_dirty = true;
     });
   
-    var server;
     cm.on("keyup", function (cm, event) {
+      var key = event.key || '';
       var keyCode = ('which' in event) ? event.which : event.keyCode;
       var ternTooltip = document.getElementsByClassName('CodeMirror-Tern-tooltip')[0];
-      if (keyCode == 190)
-        if (event.shiftKey)
-          return;
-        else if (server) {
-          server.complete(cm, server);
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+        // Complete while typing a name, after a dot, or after a digit.
+        if (/^[\w.$]$/.test(key) || (!key && ((keyCode >= 48 && keyCode <= 57) ||
+            (keyCode >= 65 && keyCode <= 90) || keyCode == 190))) {
+          autoComplete(cm);
         }
-      if (keyCode == 57 && window.event.shiftKey && ternTooltip)
+      }
+      if (keyCode == 57 && event.shiftKey && ternTooltip)
         $(ternTooltip).show();
       if (keyCode == 27 && ternTooltip)
         $(ternTooltip).hide();
@@ -1499,7 +1802,7 @@ $(function () {
       };
     });
     cm.on("codemirror_hint_pick", function (i) {
-      var data = i.data.data;
+      var data = (i.data && i.data.data) || {};
       var editor = i.editor;
       var cur = editor.getCursor();
       var token = data.type;
@@ -1575,6 +1878,8 @@ $(function () {
 
   function setupTernServer(data) {
     var plugins = {};
+    tern_api_data = data;
+    static_api_classes = null;
     server = new CodeMirror.TernServer({
       defs: [data, defaultJSAutocomplete()],
       plugins: plugins
@@ -1582,7 +1887,7 @@ $(function () {
 
     window.snd_xplore_editor.addKeyMap({
       "Ctrl-Space": function(cm) {
-        server.complete(cm);
+        if (!completeScriptInclude(cm)) server.complete(cm);
       },
       "Ctrl-I": function(cm) {
         server.showType(cm);

@@ -1281,6 +1281,139 @@ snd_Xplore.Logtail.prototype.getMessages = function getMessages() {
   return this.messages;
 };
 
+//==============================================================================
+// Script Include Members
+//==============================================================================
+
+/**
+ * Reads the public members of a Script Include for editor completion.
+ *
+ * @param {string} class_name - The Script Include name or api_name.
+ */
+snd_Xplore.ScriptIncludeMembers = function ScriptIncludeMembers(class_name) {
+  this.class_name = typeof class_name === 'string' ? class_name.trim() : '';
+};
+
+/**
+ * Check if the current user can read Script Includes. Matches the admin check
+ * used by the Xplore processor, including impersonation.
+ *
+ * @returns {boolean} True when the caller has the admin role.
+ */
+snd_Xplore.ScriptIncludeMembers.prototype.hasAccess = function hasAccess() {
+  if (typeof window !== 'undefined') return false;
+  if (gs.getImpersonatingUserName()) {
+    var gr = new GlideRecord('sys_user_has_role');
+    gr.addQuery('user.user_name', gs.getImpersonatingUserName());
+    gr.addQuery('role.name', 'admin');
+    gr.setLimit(1);
+    gr.query();
+    return gr.hasNext();
+  }
+  return gs.hasRole('admin');
+};
+
+/**
+ * Get the public methods and properties of the Script Include.
+ *
+ * @returns {Object} An object with found {boolean} and members {Array}.
+ */
+snd_Xplore.ScriptIncludeMembers.prototype.get = function get() {
+  var empty = {found: false, members: []};
+  var script;
+  var gr;
+
+  if (!this.class_name || this.class_name.length > 255) return empty;
+  if (!/^[A-Za-z0-9_$.]+$/.test(this.class_name)) return empty;
+  if (!this.hasAccess()) return empty;
+
+  gr = new GlideRecordSecure('sys_script_include');
+  if (!gr.isValid()) return empty;
+  gr.addQuery('active', true);
+  if (this.class_name.indexOf('.') > -1) {
+    gr.addQuery('api_name', this.class_name);
+  } else {
+    gr.addQuery('name', this.class_name);
+  }
+  gr.setLimit(1);
+  gr.query();
+  if (!gr.next()) return empty;
+
+  try {
+    script = gr.getValue('script');
+  } catch (e) {
+    return empty;
+  }
+  if (script === null || script === undefined) return empty;
+
+  return {found: true, members: this.parse(script)};
+};
+
+/**
+ * Extract public methods and instance properties from Script Include code.
+ *
+ * @param {string} script - The Script Include script field.
+ * @returns {Array} Member objects with name, type and, for methods, signature.
+ */
+snd_Xplore.ScriptIncludeMembers.prototype.parse = function parse(script) {
+  var members = [];
+  var seen = {};
+  var excluded = {
+    initialize: true, type: true, constructor: true, if: true, for: true,
+    while: true, switch: true, catch: true, do: true, else: true, try: true,
+    finally: true, with: true, function: true, return: true
+  };
+  var match;
+  var regex;
+
+  /**
+   * Add a method member when it is new.
+   *
+   * @param {string} name - The method name.
+   * @param {string} params - The parameter list.
+   */
+  function addMethod(name, params) {
+    if (!name || excluded[name] || seen[name]) return;
+    seen[name] = true;
+    params = (params || '').replace(/\s+/g, ' ').trim();
+    members.push({
+      name: name,
+      type: 'method',
+      signature: name + '(' + params + ')'
+    });
+  }
+
+  /**
+   * Add an instance property member when it is new.
+   *
+   * @param {string} name - The property name.
+   */
+  function addProperty(name) {
+    if (!name || seen[name]) return;
+    seen[name] = true;
+    members.push({name: name, type: 'property'});
+  }
+
+  regex = /\.prototype\.([A-Za-z_$][\w$]*)\s*=\s*function\s*\(([^)]*)\)/g;
+  while ((match = regex.exec(script))) addMethod(match[1], match[2]);
+
+  regex = /(?:^|[,{\s])['"]?([A-Za-z_$][\w$]*)['"]?\s*:\s*function\s*\(([^)]*)\)/g;
+  while ((match = regex.exec(script))) addMethod(match[1], match[2]);
+
+  regex = /(?:^|[\n{};])\s*(?:(?:static|async)\s+)*([A-Za-z_$][\w$]*)\s*\(([^()]*)\)\s*\{/g;
+  while ((match = regex.exec(script))) addMethod(match[1], match[2]);
+
+  regex = /this\.([A-Za-z_$][\w$]*)\s*=(?!=)/g;
+  while ((match = regex.exec(script))) addProperty(match[1]);
+
+  members.sort(function (a, b) {
+    if (a.name < b.name) return -1;
+    if (a.name > b.name) return 1;
+    return 0;
+  });
+  return members;
+};
+
 snd_Xplore.ScriptHistory = (function () {
 
   if (typeof window === 'object') return;
